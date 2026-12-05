@@ -15,12 +15,29 @@ struct OpenRouterTranscriptionTests {
             "OpenRouter",
             longTerm,
             exactLimitTerm,
-            "한국어용어",
             "Soniox",
         ]
 
         let normalized = OpenRouterTranscriptionClient.normalizedKeyterms(input, maxItems: 3)
         #expect(normalized == ["VoiceInk", "OpenRouter", exactLimitTerm])
+    }
+
+    @Test func normalizedKeytermsHandlesNonASCIIAndUTF16Boundaries() {
+        // Each emoji uses 2 UTF-16 code units, so 50 fit within 100 and 51 exceed it.
+        let exactUTF16LimitEmoji = String(repeating: "😀", count: 50)
+        let overUTF16LimitEmoji = String(repeating: "😀", count: 51)
+        let exactKoreanLimit = String(repeating: "가", count: 100)
+        let overKoreanLimit = String(repeating: "가", count: 101)
+
+        let normalized = OpenRouterTranscriptionClient.normalizedKeyterms([
+            "한국어용어",
+            exactUTF16LimitEmoji,
+            overUTF16LimitEmoji,
+            exactKoreanLimit,
+            overKoreanLimit,
+        ])
+
+        #expect(normalized == ["한국어용어", exactUTF16LimitEmoji, exactKoreanLimit])
     }
 
     @Test func normalizedKeytermsClampsToDefaultMaximumAndHandlesNonPositiveCap() {
