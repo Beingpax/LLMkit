@@ -39,12 +39,34 @@ public struct OpenRouterReasoningCapabilities: Codable, Sendable, Hashable {
     }
 }
 
+public struct OpenRouterTranscriptionCapabilities: Codable, Sendable, Hashable {
+    public let supportsKeyterms: Bool
+    public let maxKeyterms: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case supportsKeyterms = "supports_keyterms"
+        case maxKeyterms = "max_keyterms"
+    }
+
+    public init(supportsKeyterms: Bool = false, maxKeyterms: Int? = nil) {
+        self.supportsKeyterms = supportsKeyterms
+        self.maxKeyterms = maxKeyterms
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        supportsKeyterms = try container.decodeIfPresent(Bool.self, forKey: .supportsKeyterms) ?? false
+        maxKeyterms = try container.decodeIfPresent(Int.self, forKey: .maxKeyterms)
+    }
+}
+
 public struct OpenRouterModel: Codable, Sendable, Hashable {
     public let id: String
     public let name: String?
     public let supportedParameters: [String]
     public let reasoning: OpenRouterReasoningCapabilities?
     public let architecture: OpenRouterModelArchitecture?
+    public let transcription: OpenRouterTranscriptionCapabilities?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -52,6 +74,7 @@ public struct OpenRouterModel: Codable, Sendable, Hashable {
         case supportedParameters = "supported_parameters"
         case reasoning
         case architecture
+        case transcription
     }
 
     public init(
@@ -59,13 +82,15 @@ public struct OpenRouterModel: Codable, Sendable, Hashable {
         name: String? = nil,
         supportedParameters: [String] = [],
         reasoning: OpenRouterReasoningCapabilities? = nil,
-        architecture: OpenRouterModelArchitecture? = nil
+        architecture: OpenRouterModelArchitecture? = nil,
+        transcription: OpenRouterTranscriptionCapabilities? = nil
     ) {
         self.id = id
         self.name = name
         self.supportedParameters = supportedParameters
         self.reasoning = reasoning
         self.architecture = architecture
+        self.transcription = transcription
     }
 
     public init(from decoder: Decoder) throws {
@@ -75,6 +100,7 @@ public struct OpenRouterModel: Codable, Sendable, Hashable {
         supportedParameters = try container.decodeIfPresent([String].self, forKey: .supportedParameters) ?? []
         reasoning = try container.decodeIfPresent(OpenRouterReasoningCapabilities.self, forKey: .reasoning)
         architecture = try container.decodeIfPresent(OpenRouterModelArchitecture.self, forKey: .architecture)
+        transcription = try container.decodeIfPresent(OpenRouterTranscriptionCapabilities.self, forKey: .transcription)
     }
 }
 
@@ -245,25 +271,73 @@ public struct OpenRouterCompletion: Sendable, Hashable {
 public struct OpenRouterClient: Sendable {
     public static let chatCompletionsURL = URL(string: "https://openrouter.ai/api/v1/chat/completions")!
     public static let modelsURL = URL(string: "https://openrouter.ai/api/v1/models")!
+    public static let transcriptionModelsURL = URL(string: "https://openrouter.ai/api/v1/audio/transcriptions/models")!
 
     /// Fetches full model capabilities needed to form compatible OpenRouter requests.
     public static func fetchModelCatalog(timeout: TimeInterval = 15) async throws -> [OpenRouterModel] {
         try await fetchModelCatalog(from: modelsURL, timeout: timeout)
     }
 
-    /// Fetches models accepted by OpenRouter's dedicated speech-to-text endpoint.
+    /// Fetches models accepted by OpenRouter's dedicated speech-to-text endpoint,
+    /// enriched with per-model transcription capabilities when available.
     /// These models are excluded from the default text-output catalog.
     public static func fetchTranscriptionModelCatalog(timeout: TimeInterval = 15) async throws -> [OpenRouterModel] {
         var components = URLComponents(url: modelsURL, resolvingAgainstBaseURL: false)!
         components.queryItems = [URLQueryItem(name: "output_modalities", value: "transcription")]
-        let catalog = try await fetchModelCatalog(from: components.url!, timeout: timeout)
-        return catalog.filter {
+
+        async let baseCatalog = fetchModelCatalog(from: components.url!, timeout: timeout)
+        async let capabilityData = try? fetchCatalogData(from: transcriptionModelsURL, timeout: timeout)
+
+        let filtered = try await baseCatalog.filter {
             $0.architecture?.inputModalities.contains("audio") == true
                 && $0.architecture?.outputModalities.contains("transcription") == true
+        }
+        guard let data = await capabilityData,
+              let enriched = try? mergeTranscriptionCapabilities(into: filtered, from: data)
+        else {
+            return filtered
+        }
+        return enriched
+    }
+
+    static func mergeTranscriptionCapabilities(
+        into catalog: [OpenRouterModel],
+        from data: Data
+    ) throws -> [OpenRouterModel] {
+        let decoded = try decodeJSON(OpenRouterTranscriptionModelsResponse.self, from: data)
+        var capabilitiesByID: [String: OpenRouterTranscriptionCapabilities] = [:]
+        capabilitiesByID.reserveCapacity(decoded.data.count)
+
+        for entry in decoded.data {
+            let keyterms = entry.outputModalities
+                .first(where: { $0.type == "transcription" })?
+                .supportedParameters?
+                .keyterms
+            capabilitiesByID[entry.id] = OpenRouterTranscriptionCapabilities(
+                supportsKeyterms: keyterms != nil,
+                maxKeyterms: keyterms?.maxItems
+            )
+        }
+
+        return catalog.map { model in
+            OpenRouterModel(
+                id: model.id,
+                name: model.name,
+                supportedParameters: model.supportedParameters,
+                reasoning: model.reasoning,
+                architecture: model.architecture,
+                transcription: capabilitiesByID[model.id] ?? OpenRouterTranscriptionCapabilities(supportsKeyterms: false)
+            )
         }
     }
 
     private static func fetchModelCatalog(from url: URL, timeout: TimeInterval) async throws -> [OpenRouterModel] {
+        let data = try await fetchCatalogData(from: url, timeout: timeout)
+        let decoded = try decodeJSON(OpenRouterModelsResponse.self, from: data)
+        return decoded.data.sorted { $0.id.localizedCaseInsensitiveCompare($1.id) == .orderedAscending }
+    }
+
+    private static func fetchCatalogData(from url: URL, timeout: TimeInterval) async throws -> Data {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -274,9 +348,7 @@ public struct OpenRouterClient: Sendable {
             maxRetries: 0
         )
         try validateHTTPResponse(response, data: data)
-
-        let decoded = try decodeJSON(OpenRouterModelsResponse.self, from: data)
-        return decoded.data.sorted { $0.id.localizedCaseInsensitiveCompare($1.id) == .orderedAscending }
+        return data
     }
 
     /// Compatibility helper for callers that only need model IDs.
@@ -399,6 +471,48 @@ public struct OpenRouterClient: Sendable {
 
 private struct OpenRouterModelsResponse: Decodable {
     let data: [OpenRouterModel]
+}
+
+private struct OpenRouterTranscriptionModelsResponse: Decodable {
+    let data: [Entry]
+
+    struct Entry: Decodable {
+        let id: String
+        let outputModalities: [OutputModality]
+
+        enum CodingKeys: String, CodingKey {
+            case id
+            case outputModalities = "output_modalities"
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            id = try container.decode(String.self, forKey: .id)
+            outputModalities = try container.decodeIfPresent([OutputModality].self, forKey: .outputModalities) ?? []
+        }
+    }
+
+    struct OutputModality: Decodable {
+        let type: String?
+        let supportedParameters: SupportedParameters?
+
+        enum CodingKeys: String, CodingKey {
+            case type
+            case supportedParameters = "supported_parameters"
+        }
+    }
+
+    struct SupportedParameters: Decodable {
+        let keyterms: KeytermsParameter?
+    }
+
+    struct KeytermsParameter: Decodable {
+        let maxItems: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case maxItems = "max_items"
+        }
+    }
 }
 
 private struct OpenRouterChatRequest: Encodable {
