@@ -14,6 +14,7 @@ public struct ElevenLabsClient: Sendable {
     ///   - model: Model name (e.g. `"scribe_v2"`).
     ///   - language: Optional language code. Pass `nil` for auto-detect.
     ///   - customVocabulary: Optional keyterms to bias recognition toward.
+    ///   - noVerbatim: Whether to remove filler words and disfluencies (default true).
     ///   - timeout: Request timeout in seconds (default 30).
     /// - Returns: The transcribed text.
     public static func transcribe(
@@ -23,28 +24,21 @@ public struct ElevenLabsClient: Sendable {
         model: String,
         language: String? = nil,
         customVocabulary: [String] = [],
+        noVerbatim: Bool = true,
         timeout: TimeInterval = 30
     ) async throws -> String {
         try validateAPIKey(apiKey)
 
         let url = URL(string: "https://api.elevenlabs.io/v1/speech-to-text")!
 
-        var form = MultipartFormData()
-
-        form.addFile(name: "file", fileName: fileName, mimeType: "audio/wav", fileData: audioData)
-        form.addField(name: "model_id", value: model)
-        form.addField(name: "temperature", value: "0.0")
-        form.addField(name: "tag_audio_events", value: "false")
-
-        if let language, !language.isEmpty {
-            form.addField(name: "language_code", value: language)
-        }
-
-        form.addField(name: "no_verbatim", value: "true")
-
-        for keyterm in normalizedKeyterms(customVocabulary) {
-            form.addField(name: "keyterms", value: keyterm)
-        }
+        let form = buildMultipartForm(
+            audioData: audioData,
+            fileName: fileName,
+            model: model,
+            language: language,
+            customVocabulary: customVocabulary,
+            noVerbatim: noVerbatim
+        )
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -58,6 +52,34 @@ public struct ElevenLabsClient: Sendable {
 
         let decoded = try decodeJSON(ElevenLabsResponse.self, from: data)
         return decoded.text
+    }
+
+    static func buildMultipartForm(
+        audioData: Data,
+        fileName: String,
+        model: String,
+        language: String?,
+        customVocabulary: [String],
+        noVerbatim: Bool = true
+    ) -> MultipartFormData {
+        var form = MultipartFormData()
+
+        form.addFile(name: "file", fileName: fileName, mimeType: "audio/wav", fileData: audioData)
+        form.addField(name: "model_id", value: model)
+        form.addField(name: "temperature", value: "0.0")
+        form.addField(name: "tag_audio_events", value: "false")
+
+        if let language, !language.isEmpty {
+            form.addField(name: "language_code", value: language)
+        }
+
+        form.addField(name: "no_verbatim", value: String(noVerbatim))
+
+        for keyterm in normalizedKeyterms(customVocabulary) {
+            form.addField(name: "keyterms", value: keyterm)
+        }
+
+        return form
     }
 
     private static func normalizedKeyterms(_ terms: [String]) -> [String] {
