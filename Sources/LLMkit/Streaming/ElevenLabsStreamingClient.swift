@@ -29,7 +29,20 @@ public final class ElevenLabsStreamingClient: StreamingTranscriptionProvider, Se
     }
 
     public func connect(apiKey: String, model: String, language: String?, customVocabulary: [String] = []) async throws {
-        try await connection.connect(apiKey: apiKey, model: model, language: language, terms: customVocabulary)
+        try await connect(apiKey: apiKey, model: model, language: language, customVocabulary: customVocabulary, noVerbatim: true)
+    }
+
+    /// Set `noVerbatim` to false to retain filler words and disfluencies.
+    public func connect(
+        apiKey: String,
+        model: String,
+        language: String?,
+        customVocabulary: [String] = [],
+        noVerbatim: Bool = true
+    ) async throws {
+        try await connection.connect(
+            apiKey: apiKey, model: model, language: language, terms: customVocabulary, noVerbatim: noVerbatim
+        )
     }
 
     public func sendAudioChunk(_ data: Data) async throws { await connection.enqueue(data) }
@@ -40,7 +53,7 @@ public final class ElevenLabsStreamingClient: StreamingTranscriptionProvider, Se
     public func disconnect() async { await connection.disconnect() }
 }
 
-private actor ElevenLabsConnection {
+actor ElevenLabsConnection {
     private let endpoint: URL
     private let handshakeTimeout: TimeInterval
     private let sendTimeout: TimeInterval
@@ -80,24 +93,14 @@ private actor ElevenLabsConnection {
         value.isFinite && value > 0 ? value : fallback
     }
 
-    func connect(apiKey: String, model: String, language: String?, terms: [String]) async throws {
+    func connect(
+        apiKey: String, model: String, language: String?, terms: [String], noVerbatim: Bool = true
+    ) async throws {
         try validateAPIKey(apiKey)
         guard !stopped, socket == nil else { throw ElevenLabsStreamingError.connection("Session is already used.") }
-        guard var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else {
-            throw LLMKitError.invalidURL(endpoint.absoluteString)
-        }
-        var query = [
-            URLQueryItem(name: "model_id", value: model),
-            URLQueryItem(name: "audio_format", value: "pcm_16000"),
-            URLQueryItem(name: "commit_strategy", value: "manual"),
-            URLQueryItem(name: "no_verbatim", value: "true")
-        ]
-        if let language, language != "auto", !language.isEmpty {
-            query.append(URLQueryItem(name: "language_code", value: language))
-        }
-        query += Self.normalizedKeyterms(terms).map { URLQueryItem(name: "keyterms", value: $0) }
-        components.queryItems = query
-        guard let url = components.url else { throw LLMKitError.invalidURL(endpoint.absoluteString) }
+        let url = try Self.streamingURL(
+            endpoint: endpoint, model: model, language: language, terms: terms, noVerbatim: noVerbatim
+        )
         var request = URLRequest(url: url)
         request.setValue(apiKey, forHTTPHeaderField: "xi-api-key")
         let session = URLSession(configuration: .ephemeral)
@@ -317,14 +320,48 @@ private actor ElevenLabsConnection {
         return .server(type: type, message: json["error"] as? String ?? json["message"] as? String ?? type)
     }
 
+    static func streamingURL(
+        endpoint: URL, model: String, language: String?, terms: [String], noVerbatim: Bool = true
+    ) throws -> URL {
+        guard var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else {
+            throw LLMKitError.invalidURL(endpoint.absoluteString)
+        }
+        var query = [
+            URLQueryItem(name: "model_id", value: model),
+            URLQueryItem(name: "audio_format", value: "pcm_16000"),
+            URLQueryItem(name: "commit_strategy", value: "manual"),
+            URLQueryItem(name: "no_verbatim", value: String(noVerbatim))
+        ]
+        if let language, language != "auto", !language.isEmpty {
+            query.append(URLQueryItem(name: "language_code", value: language))
+        }
+        query += Self.normalizedKeyterms(terms).map { URLQueryItem(name: "keyterms", value: $0) }
+        components.queryItems = query
+        // Form-style query parsers decode a literal plus as a space.
+        components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        guard let url = components.url else { throw LLMKitError.invalidURL(endpoint.absoluteString) }
+        return url
+    }
+
     private static func normalizedKeyterms(_ terms: [String]) -> [String] {
         let unsupported = Set("<>{}[]\\")
         var seen = Set<String>()
-        return Array(terms.compactMap { term -> String? in
+        var result: [String] = []
+        // Count decoded Unicode code points rather than percent-encoded URL bytes.
+        var remainingCharacters = 1_000
+
+        for term in terms {
             let value = term.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !value.isEmpty, value.count <= 20, !value.contains(where: unsupported.contains),
-                  seen.insert(value.lowercased()).inserted else { return nil }
-            return value
-        }.prefix(50))
+            let length = value.unicodeScalars.count
+            guard length > 0, length <= remainingCharacters,
+                  !value.contains(where: unsupported.contains),
+                  seen.insert(value.lowercased()).inserted else { continue }
+
+            result.append(value)
+            remainingCharacters -= length
+            if result.count == 100 || remainingCharacters == 0 { break }
+        }
+
+        return result
     }
 }
