@@ -1,12 +1,20 @@
 import Foundation
 
-/// Real-time transcription client for `gemini-3.5-transcribe-live`.
+/// Real-time transcription client for `gemini-transcribe-live-1` and `gemini-3.5-transcribe-live`.
 ///
 /// Sends base64-encoded raw PCM chunks over Gemini's Live API WebSocket and
 /// emits speculative interim text plus authoritative finalized segments.
 public final class GeminiStreamingClient: StreamingTranscriptionProvider, @unchecked Sendable {
     private static let endpoint =
         "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+
+    /// Maps each accepted model name (batch or live) to its live model.
+    private static let liveModels: [String: String] = [
+        "gemini-transcribe-1": "gemini-transcribe-live-1",
+        "gemini-transcribe-live-1": "gemini-transcribe-live-1",
+        "gemini-3.5-transcribe": "gemini-3.5-transcribe-live",
+        "gemini-3.5-transcribe-live": "gemini-3.5-transcribe-live",
+    ]
 
     private let stateLock = NSLock()
     private var webSocketTask: URLSessionWebSocketTask?
@@ -41,6 +49,8 @@ public final class GeminiStreamingClient: StreamingTranscriptionProvider, @unche
         finalizationContinuation?.finish()
     }
 
+    /// Opens a live session. `model` may be a batch name such as `gemini-transcribe-1`;
+    /// the matching live model is used. Custom vocabulary is trimmed to the first 1,000 unique terms.
     public func connect(
         apiKey: String,
         model: String,
@@ -48,6 +58,9 @@ public final class GeminiStreamingClient: StreamingTranscriptionProvider, @unche
         customVocabulary: [String] = []
     ) async throws {
         try validateAPIKey(apiKey)
+        guard let liveModel = Self.liveModels[model.lowercased()] else {
+            throw LLMKitError.unsupportedModel(model)
+        }
 
         guard var components = URLComponents(string: Self.endpoint) else {
             throw LLMKitError.invalidURL(Self.endpoint)
@@ -75,12 +88,6 @@ public final class GeminiStreamingClient: StreamingTranscriptionProvider, @unche
             await self?.receiveLoop()
         }
 
-        let requestedModel = model.lowercased()
-        guard requestedModel == "gemini-3.5-transcribe"
-                || requestedModel == "gemini-3.5-transcribe-live" else {
-            throw LLMKitError.unsupportedModel(model)
-        }
-        let liveModel = "gemini-3.5-transcribe-live"
         let languageCodes: [String]
         if let language, !language.isEmpty, language.lowercased() != "auto" {
             languageCodes = [language]
@@ -286,7 +293,7 @@ public final class GeminiStreamingClient: StreamingTranscriptionProvider, @unche
             let key = trimmed.lowercased()
             guard seen.insert(key).inserted else { continue }
             result.append(trimmed)
-            if result.count == 1_000 { break }
+            if result.count == GeminiTranscriptionClient.maxVocabularyTerms { break }
         }
         return result
     }

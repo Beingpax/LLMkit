@@ -43,7 +43,7 @@ let geminiResponse = try await GeminiLLMClient.chatCompletion(
 let geminiTranscript = try await GeminiTranscriptionClient.transcribe(
     audioData: data,
     apiKey: "...",
-    model: "gemini-3.5-transcribe",
+    model: "gemini-transcribe-1",
     fileName: "recording.wav",
     language: "en-US",
     customVocabulary: ["VoiceInk"],
@@ -61,8 +61,9 @@ for await event in client.transcriptionEvents { /* .partial, .committed, .error 
 
 `GeminiTranscriptionClient` uploads dedicated-model audio through the Gemini Files API, creates a
 non-stored Interactions request, and deletes the uploaded file after the request completes. Use
-`GeminiStreamingClient` with `gemini-3.5-transcribe`; it automatically selects the corresponding
-`gemini-3.5-transcribe-live` model and uses Verbatim transcription.
+`GeminiStreamingClient` with `gemini-transcribe-1` or `gemini-3.5-transcribe`; it automatically selects the
+corresponding live model (`gemini-transcribe-live-1` or `gemini-3.5-transcribe-live`) and uses Verbatim
+transcription. Both clients send up to 1,000 unique custom vocabulary terms and drop the rest.
 
 For Nova-3 multilingual and code-switching transcription, pass `language: "multi"`. Deepgram defaults an
 omitted language to English. Both the batch and streaming clients send custom vocabulary as Nova-3 `keyterm`

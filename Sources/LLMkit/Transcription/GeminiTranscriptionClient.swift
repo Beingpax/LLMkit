@@ -8,19 +8,24 @@ public enum GeminiTranscriptionMode: String, Sendable {
     case smart
 }
 
-/// Client for the dedicated `gemini-3.5-transcribe` speech-to-text API.
+/// Client for Gemini's dedicated speech-to-text models (`gemini-transcribe-1`, `gemini-3.5-transcribe`).
 public struct GeminiTranscriptionClient: Sendable {
+    /// Dedicated batch transcription models accepted by `transcribe`.
+    public static let supportedModels: Set<String> = ["gemini-transcribe-1", "gemini-3.5-transcribe"]
+
+    /// Maximum custom vocabulary terms the dedicated models accept.
+    public static let maxVocabularyTerms = 1_000
 
     /// Transcribes audio data using the Gemini API.
     ///
     /// - Parameters:
     ///   - audioData: Raw audio bytes.
     ///   - apiKey: Google AI / Gemini API key.
-    ///   - model: Must be `"gemini-3.5-transcribe"`.
+    ///   - model: One of `supportedModels`.
     ///   - mimeType: MIME type of the audio (default `"audio/wav"`).
     ///   - fileName: Display name used when uploading to the Gemini Files API.
     ///   - language: Optional BCP-47 language hint. Pass `nil` or `"auto"` for detection.
-    ///   - customVocabulary: Terms used to bias dedicated speech recognition.
+    ///   - customVocabulary: Terms used to bias recognition; trimmed to the first `maxVocabularyTerms` unique terms.
     ///   - mode: Dedicated transcription cleanup mode (default `verbatim`).
     ///   - timeout: Request timeout in seconds (default 60).
     /// - Returns: The transcribed text.
@@ -37,7 +42,7 @@ public struct GeminiTranscriptionClient: Sendable {
     ) async throws -> String {
         try validateAPIKey(apiKey)
 
-        guard model.lowercased() == "gemini-3.5-transcribe" else {
+        guard supportedModels.contains(model.lowercased()) else {
             throw LLMKitError.unsupportedModel(model)
         }
 
@@ -263,7 +268,7 @@ public struct GeminiTranscriptionClient: Sendable {
             let key = trimmed.lowercased()
             guard seen.insert(key).inserted else { continue }
             result.append(trimmed)
-            if result.count == 1_000 { break }
+            if result.count == maxVocabularyTerms { break }
         }
         return result
     }
