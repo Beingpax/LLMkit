@@ -29,6 +29,19 @@ struct SpeechifyTests {
         #expect(event(#"{"type":"dictation.new"}"#) == .other)
     }
 
+    @Test func nearsTheLimitByAudioOrOpenTime() {
+        #expect(!SpeechifyDictation.isNearLimit(audioBytes: 269 * 32_000, openSeconds: 269))
+        #expect(SpeechifyDictation.isNearLimit(audioBytes: 270 * 32_000, openSeconds: 0))
+        #expect(SpeechifyDictation.isNearLimit(audioBytes: 0, openSeconds: 270))
+    }
+
+    @Test func framesKeepAllAudio() {
+        let pcm = Data((0..<70_000).map { UInt8($0 % 251) })
+        #expect(SpeechifyDictation.frames(of: pcm).map(\.count) == [32_000, 32_000, 6_000])
+        #expect(SpeechifyDictation.frames(of: pcm).reduce(Data(), +) == pcm)
+        #expect(SpeechifyDictation.frames(of: Data()).isEmpty)
+    }
+
     @Test func readsSamplesPastExtraWAVChunks() throws {
         let samples = Data([1, 2, 3, 4])
         #expect(try SpeechifyDictation.pcm(fromWAV: wav(samples)) == samples)

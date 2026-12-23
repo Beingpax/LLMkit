@@ -2,7 +2,6 @@ import Foundation
 
 /// Transcribes recordings with Speechify Homer. Speechify has no upload endpoint, so audio goes over its dictation socket.
 public struct SpeechifyClient: Sendable {
-    private static let frameBytes = 32_000
     /// The Free plan allows three dictations at a time, so this leaves one for live use.
     private static let maximumConcurrentPieces = 2
 
@@ -15,6 +14,8 @@ public struct SpeechifyClient: Sendable {
         polished: Bool = true, timeout: TimeInterval = 60
     ) async throws -> String {
         try validateAPIKey(apiKey)
+        let request = try SpeechifyDictation.request(apiKey: apiKey, model: model)
+        let context = try SpeechifyDictation.contextMessage(vocabulary: customVocabulary)
         let pieces = SpeechifyDictation.pieces(of: try SpeechifyDictation.pcm(fromWAV: audioData))
 
         return try await withThrowingTaskGroup(of: (Int, String).self) { group in
@@ -22,14 +23,12 @@ public struct SpeechifyClient: Sendable {
             for (index, piece) in pieces.enumerated() {
                 if index >= maximumConcurrentPieces, let (done, text) = try await group.next() { texts[done] = text }
                 group.addTask {
-                    let text = try await dictate(
-                        piece, apiKey: apiKey, model: model, customVocabulary: customVocabulary,
-                        polished: polished, timeout: timeout)
-                    return (index, text)
+                    (index, try await dictateWithRetry(
+                        piece, request: request, context: context, polished: polished, timeout: timeout))
                 }
             }
             for try await (done, text) in group { texts[done] = text }
-            return texts.filter { !$0.isEmpty }.joined(separator: " ")
+            return SpeechifyDictation.joined(texts)
         }
     }
 
@@ -49,27 +48,36 @@ public struct SpeechifyClient: Sendable {
         }
     }
 
-    private static func dictate(
-        _ pcm: Data, apiKey: String, model: String, customVocabulary: [String], polished: Bool, timeout: TimeInterval
+    /// Tries a part again when Speechify is busy or fails, so one hiccup does not lose a long recording.
+    private static func dictateWithRetry(
+        _ pcm: Data, request: URLRequest, context: String?, polished: Bool, timeout: TimeInterval
     ) async throws -> String {
-        let client = SpeechifyStreamingClient(polished: polished)
+        for delay in [1.0, 3.0] {
+            do {
+                return try await dictate(pcm, request: request, context: context, polished: polished, timeout: timeout)
+            } catch LLMKitError.httpError(let status, _) where status == 429 || status >= 500 {
+                try await Task.sleep(for: .seconds(delay))
+            }
+        }
+        return try await dictate(pcm, request: request, context: context, polished: polished, timeout: timeout)
+    }
+
+    private static func dictate(
+        _ pcm: Data, request: URLRequest, context: String?, polished: Bool, timeout: TimeInterval
+    ) async throws -> String {
+        let connection = SpeechifyConnection()
         do {
-            try await client.connect(apiKey: apiKey, model: model, language: nil, customVocabulary: customVocabulary)
-            for start in stride(from: 0, to: pcm.count, by: frameBytes) {
-                let frame = pcm.subdata(in: start..<min(start + frameBytes, pcm.count))
+            try await connection.connect(request, context: context)
+            for frame in SpeechifyDictation.frames(of: pcm) {
                 try await withStreamingDeadline(seconds: timeout, timeoutError: LLMKitError.timeout) {
-                    try await client.sendAudioChunk(frame)
+                    try await connection.send(frame)
                 }
             }
-            let text = try await withStreamingDeadline(seconds: timeout, timeoutError: LLMKitError.timeout) {
-                try await client.commit()
-                for await text in client.finalizationEvents { return text }
-                throw await client.failure ?? LLMKitError.noResultReturned
+            return try await withStreamingDeadline(seconds: timeout, timeoutError: LLMKitError.timeout) {
+                try await connection.finish(polished: polished)
             }
-            await client.disconnect()
-            return text
         } catch {
-            await client.disconnect()
+            await connection.close()
             throw error
         }
     }

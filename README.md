@@ -75,8 +75,9 @@ fail with HTTP 413, so callers can re-encode to AAC audio in an M4A container an
 after `commit()`. A nil or `"auto"` language on `zoom-scribe-multilingual` enables continuous language detection.
 
 `SpeechifyClient` accepts 16 kHz mono PCM16 WAV of any length and splits it to fit Speechify's 5-minute limit.
-`SpeechifyStreamingClient` delivers the full transcript on `finalizationEvents` after `commit()`. That stream finishes
-without a value if the dictation fails or passes 5 minutes, so callers can fall back to `SpeechifyClient`. Both are
+`SpeechifyStreamingClient` delivers the full transcript on `finalizationEvents` after `commit()`. Past 5
+minutes it continues on a new connection. The stream finishes without a value if any part fails, so callers can fall
+back to `SpeechifyClient`. Both are
 English only, send up to 200 vocabulary terms, and take `polished: false` for the words as spoken.
 
 ## Requirements

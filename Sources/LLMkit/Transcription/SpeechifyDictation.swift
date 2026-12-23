@@ -72,6 +72,32 @@ enum SpeechifyDictation {
         }
     }
 
+    /// Failures on Speechify's side map to 503, so they can be told apart from bad requests.
+    static func error(code: String, message: String) -> LLMKitError {
+        let isServerFault = ["upstream_failure", "internal_error", "service_unavailable"].contains(code)
+        return .httpError(statusCode: isServerFault ? 503 : 400, message: message)
+    }
+
+    static func joined(_ texts: [String]) -> String {
+        texts.filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    // MARK: - Long dictations
+
+    /// Audio held back to find a quiet moment for moving to a new connection.
+    static let holdBytes = 10 * bytesPerSecond
+
+    static func isNearLimit(audioBytes: Int, openSeconds: Double) -> Bool {
+        max(Double(audioBytes) / Double(bytesPerSecond), openSeconds) >= 270
+    }
+
+    /// Splits audio into messages, which Speechify limits to 256 KiB.
+    static func frames(of pcm: Data) -> [Data] {
+        stride(from: 0, to: pcm.count, by: bytesPerSecond).map {
+            pcm.subdata(in: $0..<min($0 + bytesPerSecond, pcm.count))
+        }
+    }
+
     // MARK: - Recordings
 
     /// Extracts the samples from a 16 kHz mono PCM16 WAV file.
@@ -123,7 +149,7 @@ enum SpeechifyDictation {
     }
 
     /// The middle of the quietest 200 ms window in the range.
-    private static func quietestOffset(in pcm: Data, from start: Int, to end: Int) -> Int {
+    static func quietestOffset(in pcm: Data, from start: Int, to end: Int) -> Int {
         let window = bytesPerSecond / 5
         var best = (offset: end, energy: Double.infinity)
         pcm.withUnsafeBytes { raw in
