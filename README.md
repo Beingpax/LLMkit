@@ -9,13 +9,13 @@ LLMkit is a pure networking layer — no UI, no persistence, no app state. It ha
 ## Clients
 
 **Transcription** (audio file → text):
-- `DeepgramClient`, `ElevenLabsClient`, `SonioxClient`, `MistralTranscriptionClient`, `GeminiTranscriptionClient`, `OpenAITranscriptionClient`, `ZoomScribeClient`
+- `DeepgramClient`, `ElevenLabsClient`, `SonioxClient`, `MistralTranscriptionClient`, `GeminiTranscriptionClient`, `OpenAITranscriptionClient`, `SpeechifyClient`, `ZoomScribeClient`
 
 **LLM Chat Completion** (messages → response):
 - `AnthropicLLMClient`, `GeminiLLMClient`, `OpenAILLMClient`, `OllamaClient`, `OpenRouterClient`
 
 **Streaming Transcription** (live audio → real-time text via WebSocket):
-- `ElevenLabsStreamingClient`, `DeepgramStreamingClient`, `GeminiStreamingClient`, `MistralStreamingClient`, `SonioxStreamingClient`, `ZoomScribeStreamingClient`
+- `ElevenLabsStreamingClient`, `DeepgramStreamingClient`, `GeminiStreamingClient`, `MistralStreamingClient`, `SonioxStreamingClient`, `SpeechifyStreamingClient`, `ZoomScribeStreamingClient`
 
 ## Usage
 
@@ -73,6 +73,11 @@ parameters; up to 100 terms are accepted by the client, subject to Deepgram's 50
 fail with HTTP 413, so callers can re-encode to AAC audio in an M4A container and retry.
 `ZoomScribeStreamingClient` (Live) expects 16 kHz mono PCM16 and delivers the full transcript on `finalizationEvents`
 after `commit()`. A nil or `"auto"` language on `zoom-scribe-multilingual` enables continuous language detection.
+
+`SpeechifyClient` accepts 16 kHz mono PCM16 WAV of any length and splits it to fit Speechify's 5-minute limit.
+`SpeechifyStreamingClient` delivers the full transcript on `finalizationEvents` after `commit()`. That stream finishes
+without a value if the dictation fails or passes 5 minutes, so callers can fall back to `SpeechifyClient`. Both are
+English only, send up to 200 vocabulary terms, and take `polished: false` for the words as spoken.
 
 ## Requirements
 
