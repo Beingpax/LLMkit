@@ -8,21 +8,32 @@ import Foundation
 public final class AssemblyAIStreamingClient: StreamingTranscriptionProvider, @unchecked Sendable {
     private static let keytermLimit = 100
     private static let minimumChunkBytes = 1_600
+    private static let defaultEndpoint = "wss://streaming.assemblyai.com/v3/ws"
 
+    private let endpoint: String
+    private var eventsContinuation: AsyncStream<StreamingTranscriptionEvent>.Continuation?
+    private var finalizationContinuation: AsyncStream<String>.Continuation?
+    public let finalizationEvents: AsyncStream<String>
+
+    /// Guards the state below. `disconnect()` can run while audio is being sent and transcripts are arriving.
+    private let stateLock = NSLock()
     private var webSocketTask: URLSessionWebSocketTask?
     private var urlSession: URLSession?
-    private var eventsContinuation: AsyncStream<StreamingTranscriptionEvent>.Continuation?
     private var receiveTask: Task<Void, Never>?
     private var pendingAudio = Data()
     private var committedTurns: [Int: String] = [:]
-    private var finalizationContinuation: AsyncStream<String>.Continuation?
-    public let finalizationEvents: AsyncStream<String>
     private var didSendTerminate = false
     private var didReceiveTermination = false
 
     public private(set) var transcriptionEvents: AsyncStream<StreamingTranscriptionEvent>
 
-    public init() {
+    public convenience init() {
+        self.init(endpoint: Self.defaultEndpoint)
+    }
+
+    /// Tests connect to a local server.
+    init(endpoint: String) {
+        self.endpoint = endpoint
         var continuation: AsyncStream<StreamingTranscriptionEvent>.Continuation!
         var finalContinuation: AsyncStream<String>.Continuation!
         finalizationEvents = AsyncStream { finalContinuation = $0 }
@@ -60,8 +71,8 @@ public final class AssemblyAIStreamingClient: StreamingTranscriptionProvider, @u
             throw LLMKitError.missingAPIKey
         }
 
-        guard let url = Self.streamingURL(model: model, language: language, customVocabulary: customVocabulary, prompt: prompt, additionalParameters: additionalParameters) else {
-            throw LLMKitError.invalidURL("wss://streaming.assemblyai.com/v3/ws")
+        guard let url = Self.streamingURL(endpoint: endpoint, model: model, language: language, customVocabulary: customVocabulary, prompt: prompt, additionalParameters: additionalParameters) else {
+            throw LLMKitError.invalidURL(endpoint)
         }
 
         var request = URLRequest(url: url)
@@ -69,12 +80,14 @@ public final class AssemblyAIStreamingClient: StreamingTranscriptionProvider, @u
 
         let session = URLSession(configuration: .default)
         let task = session.webSocketTask(with: request)
-        urlSession = session
-        webSocketTask = task
-        pendingAudio.removeAll(keepingCapacity: true)
-        committedTurns.removeAll()
-        didSendTerminate = false
-        didReceiveTermination = false
+        stateLock.withLock {
+            urlSession = session
+            webSocketTask = task
+            pendingAudio.removeAll(keepingCapacity: true)
+            committedTurns.removeAll()
+            didSendTerminate = false
+            didReceiveTermination = false
+        }
         task.resume()
 
         do {
@@ -82,77 +95,106 @@ public final class AssemblyAIStreamingClient: StreamingTranscriptionProvider, @u
         } catch {
             task.cancel(with: .normalClosure, reason: nil)
             session.invalidateAndCancel()
-            webSocketTask = nil
-            urlSession = nil
+            stateLock.withLock {
+                webSocketTask = nil
+                urlSession = nil
+            }
             throw error
         }
 
-        receiveTask = Task { [weak self] in
-            await self?.receiveLoop()
+        stateLock.withLock {
+            receiveTask = Task { [weak self] in
+                await self?.receiveLoop()
+            }
         }
     }
 
     public func sendAudioChunk(_ data: Data) async throws {
-        guard let task = webSocketTask else {
+        let connectedTask = stateLock.withLock { () -> URLSessionWebSocketTask? in
+            guard let webSocketTask else { return nil }
+            pendingAudio.append(data)
+            return webSocketTask
+        }
+        guard let task = connectedTask else {
             throw LLMKitError.networkError("Not connected to AssemblyAI streaming.")
         }
 
-        pendingAudio.append(data)
-        while pendingAudio.count >= Self.minimumChunkBytes {
-            let chunk = pendingAudio.prefix(Self.minimumChunkBytes)
-            try await task.send(.data(Data(chunk)))
-            pendingAudio.removeFirst(Self.minimumChunkBytes)
+        while let chunk = takeChunk(for: task) {
+            try await task.send(.data(chunk))
         }
     }
 
     public func commit() async throws {
-        guard let task = webSocketTask else {
+        let connected = stateLock.withLock { () -> (task: URLSessionWebSocketTask, tail: Data)? in
+            guard let webSocketTask else { return nil }
+            defer { pendingAudio.removeAll(keepingCapacity: true) }
+            return (webSocketTask, pendingAudio)
+        }
+        guard let (task, tail) = connected else {
             throw LLMKitError.networkError("Not connected to AssemblyAI streaming.")
         }
 
-        if !pendingAudio.isEmpty {
+        if !tail.isEmpty {
             // The API requires at least 50 ms per frame, including the final tail.
-            if pendingAudio.count < Self.minimumChunkBytes {
-                pendingAudio.append(Data(count: Self.minimumChunkBytes - pendingAudio.count))
-            }
-            try await task.send(.data(pendingAudio))
-            pendingAudio.removeAll(keepingCapacity: true)
+            let padding = Data(count: max(0, Self.minimumChunkBytes - tail.count))
+            try await task.send(.data(tail + padding))
         }
 
-        didSendTerminate = true
+        stateLock.withLock { didSendTerminate = true }
         try await task.send(.string(#"{"type":"Terminate"}"#))
     }
 
     public func disconnect() async {
-        receiveTask?.cancel()
-        receiveTask = nil
+        let released = releaseConnection()
+        released.receiveTask?.cancel()
 
-        if let task = webSocketTask {
-            if !didSendTerminate {
+        if let task = released.socket {
+            if !released.didSendTerminate {
                 try? await task.send(.string(#"{"type":"Terminate"}"#))
             }
             task.cancel(with: .normalClosure, reason: nil)
         }
 
-        webSocketTask = nil
-        urlSession?.invalidateAndCancel()
-        urlSession = nil
+        released.session?.invalidateAndCancel()
         eventsContinuation?.finish()
         finalizationContinuation?.finish()
-        pendingAudio.removeAll(keepingCapacity: false)
-        committedTurns.removeAll()
-        didSendTerminate = false
-        didReceiveTermination = false
     }
 
     // MARK: - Private
 
-    static func streamingURL(model: String, language: String?, customVocabulary: [String], prompt: String? = nil, additionalParameters: [String: String] = [:]) -> URL? {
+    /// Removes the chunk before it is sent, because `disconnect()` can clear the audio during the send.
+    private func takeChunk(for task: URLSessionWebSocketTask) -> Data? {
+        stateLock.withLock {
+            guard webSocketTask === task, pendingAudio.count >= Self.minimumChunkBytes else { return nil }
+            defer { pendingAudio.removeFirst(Self.minimumChunkBytes) }
+            return Data(pendingAudio.prefix(Self.minimumChunkBytes))
+        }
+    }
+
+    /// Resets the state at once, so that no more audio is sent, and returns what still has to be closed.
+    private func releaseConnection() -> (
+        socket: URLSessionWebSocketTask?, session: URLSession?, receiveTask: Task<Void, Never>?, didSendTerminate: Bool
+    ) {
+        stateLock.withLock {
+            defer {
+                webSocketTask = nil
+                urlSession = nil
+                receiveTask = nil
+                pendingAudio.removeAll(keepingCapacity: false)
+                committedTurns.removeAll()
+                didSendTerminate = false
+                didReceiveTermination = false
+            }
+            return (webSocketTask, urlSession, receiveTask, didSendTerminate)
+        }
+    }
+
+    static func streamingURL(endpoint: String = defaultEndpoint, model: String, language: String?, customVocabulary: [String], prompt: String? = nil, additionalParameters: [String: String] = [:]) -> URL? {
         guard !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return nil
         }
 
-        var components = URLComponents(string: "wss://streaming.assemblyai.com/v3/ws")
+        var components = URLComponents(string: endpoint)
         var queryItems = [
             URLQueryItem(name: "sample_rate", value: "16000"),
             URLQueryItem(name: "encoding", value: "pcm_s16le"),
@@ -239,7 +281,7 @@ public final class AssemblyAIStreamingClient: StreamingTranscriptionProvider, @u
                     return
                 }
 
-                handleMessage(json)
+                handleMessage(json, from: task)
             }
         } catch let error as LLMKitError {
             throw error
@@ -249,17 +291,17 @@ public final class AssemblyAIStreamingClient: StreamingTranscriptionProvider, @u
     }
 
     private func receiveLoop() async {
-        guard let task = webSocketTask else { return }
+        guard let task = stateLock.withLock({ webSocketTask }) else { return }
 
-        while !Task.isCancelled && !didReceiveTermination {
+        while !Task.isCancelled && !stateLock.withLock({ didReceiveTermination }) {
             do {
                 let message = try await task.receive()
                 switch message {
                 case .string(let text):
-                    handleTextMessage(text)
+                    handleTextMessage(text, from: task)
                 case .data(let data):
                     if let text = String(data: data, encoding: .utf8) {
-                        handleTextMessage(text)
+                        handleTextMessage(text, from: task)
                     }
                 @unknown default:
                     break
@@ -273,10 +315,10 @@ public final class AssemblyAIStreamingClient: StreamingTranscriptionProvider, @u
         }
     }
 
-    private func handleTextMessage(_ text: String) {
+    private func handleTextMessage(_ text: String, from task: URLSessionWebSocketTask) {
         guard let data = text.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
-        handleMessage(json)
+        handleMessage(json, from: task)
     }
 
     private static func serverError(_ json: [String: Any]) -> String? {
@@ -287,7 +329,8 @@ public final class AssemblyAIStreamingClient: StreamingTranscriptionProvider, @u
         return nil
     }
 
-    private func handleMessage(_ json: [String: Any]) {
+    /// `disconnect()` clears the turns at once, so what still arrives on that connection must not become the transcript.
+    private func handleMessage(_ json: [String: Any], from task: URLSessionWebSocketTask) {
         if let error = Self.serverError(json) {
             eventsContinuation?.yield(.error(error))
             return
@@ -296,10 +339,14 @@ public final class AssemblyAIStreamingClient: StreamingTranscriptionProvider, @u
         guard let type = json["type"] as? String else { return }
         switch type {
         case "Turn":
-            handleTurn(json)
+            handleTurn(json, from: task)
         case "Termination":
-            didReceiveTermination = true
-            let text = committedTurns.keys.sorted().compactMap { committedTurns[$0] }.joined(separator: " ")
+            let transcript = stateLock.withLock { () -> String? in
+                guard webSocketTask === task else { return nil }
+                didReceiveTermination = true
+                return committedTurns.keys.sorted().compactMap { committedTurns[$0] }.joined(separator: " ")
+            }
+            guard let text = transcript else { return }
             finalizationContinuation?.yield(text)
             finalizationContinuation?.finish()
             eventsContinuation?.yield(.committed(text: ""))
@@ -308,7 +355,7 @@ public final class AssemblyAIStreamingClient: StreamingTranscriptionProvider, @u
         }
     }
 
-    private func handleTurn(_ json: [String: Any]) {
+    private func handleTurn(_ json: [String: Any], from task: URLSessionWebSocketTask) {
         let transcript = (json["transcript"] as? String) ?? ""
         guard !transcript.isEmpty else { return }
 
@@ -316,8 +363,9 @@ public final class AssemblyAIStreamingClient: StreamingTranscriptionProvider, @u
         let turnOrder = json["turn_order"] as? Int
 
         if endOfTurn, let turnOrder {
-            let isNewTurn = committedTurns[turnOrder] == nil
-            committedTurns[turnOrder] = transcript
+            let isNewTurn = stateLock.withLock {
+                webSocketTask === task && committedTurns.updateValue(transcript, forKey: turnOrder) == nil
+            }
             if isNewTurn {
                 eventsContinuation?.yield(.committed(text: transcript))
             }
