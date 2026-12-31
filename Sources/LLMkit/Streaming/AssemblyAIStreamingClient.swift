@@ -296,6 +296,8 @@ public final class AssemblyAIStreamingClient: StreamingTranscriptionProvider, @u
         while !Task.isCancelled && !stateLock.withLock({ didReceiveTermination }) {
             do {
                 let message = try await task.receive()
+                // Messages from a connection that disconnect() has released are dropped.
+                guard stateLock.withLock({ webSocketTask === task }) else { return }
                 switch message {
                 case .string(let text):
                     handleTextMessage(text, from: task)

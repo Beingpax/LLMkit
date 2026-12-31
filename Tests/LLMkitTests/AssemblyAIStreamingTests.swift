@@ -12,21 +12,26 @@ struct AssemblyAIStreamingTests {
         let server = try await AssemblyAIServer()
         defer { server.stop() }
 
+        var interruptedSends = 0
         for _ in 0..<50 {
             let client = AssemblyAIStreamingClient(endpoint: server.endpoint)
             try await client.connect(apiKey: "key", model: "model", language: nil)
-            let sending = Task { try? await client.sendAudioChunk(Data(count: 1_600_000)) }
+            let sending = Task {
+                try? await client.sendAudioChunk(Data(count: 1_600_000))
+                return ContinuousClock.now
+            }
             await client.waitForFirstTurn()
+            let disconnectedAt = ContinuousClock.now
             await client.disconnect()
-            await sending.value
+            if await sending.value > disconnectedAt { interruptedSends += 1 }
         }
-        // Otherwise the audio was sent before the disconnect and the test proves nothing.
-        #expect(server.audio.count < 50 * 1_000)
+        // Otherwise all audio was sent before the disconnects and the test proves nothing.
+        #expect(interruptedSends > 0)
     }
 
-    /// While `disconnect()` waits for a stalled connection, AssemblyAI can still end the session.
+    /// While `disconnect()` waits for a stalled connection, AssemblyAI can still send a turn and end the session.
     @Test(.timeLimit(.minutes(1)))
-    func terminationDuringDisconnectIsNotAnEmptyTranscript() async throws {
+    func messagesDuringDisconnectAreIgnored() async throws {
         let server = try await AssemblyAIServer(pausesAfterFirstChunk: true)
         defer { server.stop() }
         let client = AssemblyAIStreamingClient(endpoint: server.endpoint)
@@ -43,8 +48,12 @@ struct AssemblyAIStreamingTests {
         await disconnecting.value
         await sending.value
 
+        var lateEvents: [StreamingTranscriptionEvent] = []
+        for await event in client.transcriptionEvents { lateEvents.append(event) }
+        #expect(lateEvents.isEmpty)
+        // An empty transcript would mean that nothing was said.
         let transcript = await client.finalizationEvents.first { _ in true }
-        #expect(transcript != "")
+        #expect(transcript == nil)
     }
 
     @Test(.timeLimit(.minutes(1)))
@@ -112,7 +121,10 @@ private final class AssemblyAIServer: @unchecked Sendable {
 
     /// Ends the paused sessions, as AssemblyAI does when one runs too long.
     func endSessions() {
-        for connection in lock.withLock({ paused }) { Self.send(#"{"type":"Termination"}"#, to: connection) }
+        for connection in lock.withLock({ paused }) {
+            Self.send(#"{"type":"Turn","turn_order":2,"end_of_turn":false,"transcript":"late"}"#, to: connection)
+            Self.send(#"{"type":"Termination"}"#, to: connection)
+        }
     }
 
     func resumeReading() {
